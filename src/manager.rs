@@ -1,0 +1,723 @@
+use std::collections::BTreeSet;
+
+use laravel::auth::Access;
+use laravel::cache::{self, Repository};
+use laravel::db::{self, AnyTransaction, Builder, col, values};
+use laravel::time::ToSpan;
+
+use crate::config::{PermissionConfig, PermissionTables};
+use crate::models::{PermissionRecord, PermissionSubject, Role, RoleRef, SubjectId};
+use crate::operation::Operation;
+use crate::requirement::{PermissionError, PermissionRequirement};
+
+/// Scoped role-based permission manager with two-level caching (subject -> roles, role -> scope_keys).
+#[derive(Debug, Clone)]
+pub struct PermissionManager {
+    pub tables: PermissionTables,
+    pub connection: Option<String>,
+    pub cache_store: Option<String>,
+    pub cache_ttl: u64,
+}
+
+impl Default for PermissionManager {
+    fn default() -> Self {
+        Self {
+            tables: PermissionTables::default(),
+            connection: None,
+            cache_store: None,
+            cache_ttl: 300,
+        }
+    }
+}
+
+impl PermissionManager {
+    pub fn from_config(config: &PermissionConfig) -> Self {
+        Self {
+            tables: config.tables(),
+            connection: (!config.connection.trim().is_empty()).then(|| config.connection.clone()),
+            cache_store: (!config.cache_store.trim().is_empty())
+                .then(|| config.cache_store.clone()),
+            cache_ttl: config.cache_ttl,
+        }
+    }
+
+    pub fn with_tables(mut self, tables: PermissionTables) -> Self {
+        self.tables = tables;
+        self
+    }
+
+    pub fn with_connection(mut self, connection: impl Into<String>) -> Self {
+        let s = connection.into();
+        self.connection = (!s.trim().is_empty()).then_some(s);
+        self
+    }
+
+    pub fn with_cache_ttl(mut self, ttl_seconds: u64) -> Self {
+        self.cache_ttl = ttl_seconds;
+        self
+    }
+
+    fn table(&self, name: &str) -> Builder {
+        let builder = db::table(name);
+        match &self.connection {
+            Some(conn) => builder.connection(conn),
+            None => builder,
+        }
+    }
+
+    async fn run_tx<T, F>(&self, callback: F) -> laravel::Result<T>
+    where
+        F: AsyncFnOnce(&mut AnyTransaction<'_>) -> laravel::Result<T>,
+    {
+        match &self.connection {
+            Some(conn) => db::connection(conn)?.transaction(callback).await,
+            None => db::transaction(callback).await,
+        }
+    }
+
+    fn cache_repo(&self) -> laravel::Result<Option<Repository>> {
+        if self.cache_ttl == 0 {
+            return Ok(None);
+        }
+        let repo = match &self.cache_store {
+            Some(store) => cache::store(store)?.memo(),
+            None => cache::memo()?,
+        };
+        Ok(Some(repo))
+    }
+
+    // -------------------------------------------------------------------------
+    // Permissions
+    // -------------------------------------------------------------------------
+
+    pub async fn register_permission(
+        &self,
+        req: &PermissionRequirement,
+        description: Option<&str>,
+    ) -> laravel::Result<(PermissionRecord, bool)> {
+        let scope_key = req.scope_key();
+        if let Some(existing) = self
+            .table(&self.tables.permissions)
+            .filter(col("scope_key").eq(&scope_key))
+            .first::<PermissionRecord>()
+            .await?
+        {
+            return Ok((existing, false));
+        }
+
+        let now = laravel::now();
+        let encoded_path = req.encoded_path();
+        let op_str = req.operation.as_str();
+        let id = self
+            .table(&self.tables.permissions)
+            .insert_get_id(
+                values! {
+                    scope_key: &scope_key,
+                    context: &req.context,
+                    module_path: &encoded_path,
+                    operation: op_str,
+                    description: description,
+                    created_at: &now,
+                    updated_at: &now,
+                },
+                "id",
+            )
+            .await?;
+
+        let record = self
+            .table(&self.tables.permissions)
+            .filter(col("id").eq(id))
+            .first::<PermissionRecord>()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("Inserted permission record could not be loaded"))?;
+
+        Ok((record, true))
+    }
+
+    pub async fn sync_catalog(&self, requirements: &[PermissionRequirement]) -> laravel::Result<usize> {
+        let manager = self.clone();
+        let reqs = requirements.to_vec();
+        self.run_tx(async move |_tx| {
+            let mut created = 0usize;
+            for req in &reqs {
+                let (_, is_new) = manager.register_permission(req, None).await?;
+                if is_new {
+                    created += 1;
+                }
+            }
+            Ok(created)
+        })
+        .await
+    }
+
+    pub async fn delete_permission(&self, permission_id: i64) -> laravel::Result<()> {
+        let role_ids: Vec<i64> = self
+            .table(&self.tables.permission_role)
+            .filter(col("permission_id").eq(permission_id))
+            .pluck::<i64>("role_id")
+            .await?;
+
+        let manager = self.clone();
+        self.run_tx(async move |_tx| {
+            manager
+                .table(&manager.tables.permission_role)
+                .filter(col("permission_id").eq(permission_id))
+                .delete()
+                .await?;
+            manager
+                .table(&manager.tables.permissions)
+                .filter(col("id").eq(permission_id))
+                .delete()
+                .await?;
+            Ok(())
+        })
+        .await?;
+
+        self.forget_roles(&role_ids).await?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Roles
+    // -------------------------------------------------------------------------
+
+    pub async fn create_role(
+        &self,
+        name: &str,
+        description: Option<&str>,
+    ) -> laravel::Result<Role> {
+        let now = laravel::now();
+        let id = self
+            .table(&self.tables.roles)
+            .insert_get_id(
+                values! {
+                    name: name,
+                    description: description,
+                    created_at: &now,
+                    updated_at: &now,
+                },
+                "id",
+            )
+            .await?;
+
+        self.table(&self.tables.roles)
+            .filter(col("id").eq(id))
+            .first::<Role>()
+            .await?
+            .ok_or_else(|| laravel::Error::msg("Inserted role record could not be loaded"))
+    }
+
+    pub async fn first_or_create_role(
+        &self,
+        name: &str,
+        description: Option<&str>,
+    ) -> laravel::Result<Role> {
+        if let Some(role) = self.find_role_by_name(name).await? {
+            return Ok(role);
+        }
+        self.create_role(name, description).await
+    }
+
+    pub async fn find_role_by_name(&self, name: &str) -> laravel::Result<Option<Role>> {
+        self.table(&self.tables.roles)
+            .filter(col("name").eq(name))
+            .first::<Role>()
+            .await
+    }
+
+    pub async fn delete_role(&self, role_id: i64) -> laravel::Result<()> {
+        let manager = self.clone();
+        self.run_tx(async move |_tx| {
+            manager
+                .table(&manager.tables.permission_role)
+                .filter(col("role_id").eq(role_id))
+                .delete()
+                .await?;
+            manager
+                .table(&manager.tables.role_assignments)
+                .filter(col("role_id").eq(role_id))
+                .delete()
+                .await?;
+            manager
+                .table(&manager.tables.roles)
+                .filter(col("id").eq(role_id))
+                .delete()
+                .await?;
+            Ok(())
+        })
+        .await?;
+
+        self.forget_roles(&[role_id]).await?;
+        Ok(())
+    }
+
+    pub async fn grant_permissions(
+        &self,
+        role_id: i64,
+        context: &str,
+        module_path: &[&str],
+        ops: &[Operation],
+    ) -> laravel::Result<()> {
+        let perm_ids = self.resolve_permission_ids(context, module_path, ops).await?;
+        if !perm_ids.is_empty() {
+            let rows: Vec<_> = perm_ids
+                .iter()
+                .map(|&pid| values! { permission_id: pid, role_id: role_id })
+                .collect();
+            self.table(&self.tables.permission_role)
+                .insert_or_ignore(rows)
+                .await?;
+        }
+        self.forget_roles(&[role_id]).await?;
+        Ok(())
+    }
+
+    pub async fn revoke_permissions(
+        &self,
+        role_id: i64,
+        context: &str,
+        module_path: &[&str],
+        ops: &[Operation],
+    ) -> laravel::Result<()> {
+        let perm_ids = self.resolve_permission_ids(context, module_path, ops).await?;
+        if !perm_ids.is_empty() {
+            self.table(&self.tables.permission_role)
+                .filter(col("role_id").eq(role_id) & col("permission_id").is_in(perm_ids))
+                .delete()
+                .await?;
+        }
+        self.forget_roles(&[role_id]).await?;
+        Ok(())
+    }
+
+    /// Replaces grants on `role_id` for ONE exact `(context, module_path)` scope, preserving all
+    /// other modules and contexts. Fails atomically if any requested operation is unregistered.
+    pub async fn sync_role_permissions(
+        &self,
+        role_id: i64,
+        context: &str,
+        module_path: &[&str],
+        ops: &[Operation],
+    ) -> laravel::Result<()> {
+        let scope = PermissionRequirement::new(context, module_path.iter().copied(), Operation::Access)?;
+        let target_ids = self.resolve_permission_ids(context, module_path, ops).await?;
+
+        let manager = self.clone();
+        let target_set: BTreeSet<i64> = target_ids.iter().copied().collect();
+        let scope_context = scope.context.clone();
+        let scope_path = scope.encoded_path();
+
+        self.run_tx(async move |_tx| {
+            let perm_id_col = format!("{}.id", manager.tables.permissions);
+            let pivot_perm_col = format!("{}.permission_id", manager.tables.permission_role);
+            let pivot_role_col = format!("{}.role_id", manager.tables.permission_role);
+            let ctx_col = format!("{}.context", manager.tables.permissions);
+            let path_col = format!("{}.module_path", manager.tables.permissions);
+
+            let existing: Vec<i64> = manager
+                .table(&manager.tables.permission_role)
+                .join(
+                    manager.tables.permissions.clone(),
+                    col(&perm_id_col).eq(col(&pivot_perm_col)),
+                )
+                .filter(
+                    col(&pivot_role_col).eq(role_id)
+                        & col(&ctx_col).eq(&scope_context)
+                        & col(&path_col).eq(&scope_path),
+                )
+                .pluck::<i64>(&pivot_perm_col)
+                .await?;
+
+            let to_detach: Vec<i64> = existing
+                .into_iter()
+                .filter(|id| !target_set.contains(id))
+                .collect();
+            if !to_detach.is_empty() {
+                manager
+                    .table(&manager.tables.permission_role)
+                    .filter(col("role_id").eq(role_id) & col("permission_id").is_in(to_detach))
+                    .delete()
+                    .await?;
+            }
+
+            if !target_ids.is_empty() {
+                let rows: Vec<_> = target_ids
+                    .iter()
+                    .map(|&pid| values! { permission_id: pid, role_id: role_id })
+                    .collect();
+                manager
+                    .table(&manager.tables.permission_role)
+                    .insert_or_ignore(rows)
+                    .await?;
+            }
+
+            Ok(())
+        })
+        .await?;
+
+        self.forget_roles(&[role_id]).await?;
+        Ok(())
+    }
+
+    async fn resolve_permission_ids(
+        &self,
+        context: &str,
+        module_path: &[&str],
+        ops: &[Operation],
+    ) -> laravel::Result<Vec<i64>> {
+        let mut ids = Vec::with_capacity(ops.len());
+        for &op in ops {
+            let req = PermissionRequirement::new(context, module_path.iter().copied(), op)?;
+            let scope_key = req.scope_key();
+            let id: Option<i64> = self
+                .table(&self.tables.permissions)
+                .filter(col("scope_key").eq(&scope_key))
+                .value("id")
+                .await?;
+            let id = id.ok_or_else(|| PermissionError::PermissionNotFound(req.key()))?;
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
+    // -------------------------------------------------------------------------
+    // Subjects
+    // -------------------------------------------------------------------------
+
+    pub async fn assign_roles<'a, S: PermissionSubject>(
+        &self,
+        subject: &S,
+        roles: &[RoleRef<'a>],
+    ) -> laravel::Result<()> {
+        let role_ids = self.resolve_role_ids(roles).await?;
+        if !role_ids.is_empty() {
+            let now = laravel::now();
+            let subject_id = subject.permission_subject_id();
+            let subject_type = subject.permission_subject_type();
+            let rows: Vec<_> = role_ids
+                .iter()
+                .map(|&role_id| match &subject_id {
+                    SubjectId::Int(id) => values! {
+                        role_id: role_id,
+                        subject_type: subject_type,
+                        subject_id: *id,
+                        created_at: &now,
+                        updated_at: &now,
+                    },
+                    SubjectId::Text(id) => values! {
+                        role_id: role_id,
+                        subject_type: subject_type,
+                        subject_id: id.as_str(),
+                        created_at: &now,
+                        updated_at: &now,
+                    },
+                })
+                .collect();
+            self.table(&self.tables.role_assignments)
+                .insert_or_ignore(rows)
+                .await?;
+        }
+        self.forget_subject(subject).await?;
+        Ok(())
+    }
+
+    pub async fn remove_roles<'a, S: PermissionSubject>(
+        &self,
+        subject: &S,
+        roles: &[RoleRef<'a>],
+    ) -> laravel::Result<()> {
+        let role_ids = self.resolve_role_ids(roles).await?;
+        if !role_ids.is_empty() {
+            let cond = Self::subject_filter(subject) & col("role_id").is_in(role_ids);
+            self.table(&self.tables.role_assignments)
+                .filter(cond)
+                .delete()
+                .await?;
+        }
+        self.forget_subject(subject).await?;
+        Ok(())
+    }
+
+    pub async fn sync_roles<'a, S: PermissionSubject>(
+        &self,
+        subject: &S,
+        roles: &[RoleRef<'a>],
+    ) -> laravel::Result<()> {
+        let role_ids = self.resolve_role_ids(roles).await?;
+        let subject_id = subject.permission_subject_id();
+        let subject_type = subject.permission_subject_type();
+        let filter = Self::subject_filter(subject);
+        let manager = self.clone();
+
+        self.run_tx(async move |_tx| {
+            manager
+                .table(&manager.tables.role_assignments)
+                .filter(filter)
+                .delete()
+                .await?;
+
+            if !role_ids.is_empty() {
+                let now = laravel::now();
+                let rows: Vec<_> = role_ids
+                    .iter()
+                    .map(|&role_id| match &subject_id {
+                        SubjectId::Int(id) => values! {
+                            role_id: role_id,
+                            subject_type: subject_type,
+                            subject_id: *id,
+                            created_at: &now,
+                            updated_at: &now,
+                        },
+                        SubjectId::Text(id) => values! {
+                            role_id: role_id,
+                            subject_type: subject_type,
+                            subject_id: id.as_str(),
+                            created_at: &now,
+                            updated_at: &now,
+                        },
+                    })
+                    .collect();
+                manager
+                    .table(&manager.tables.role_assignments)
+                    .insert_or_ignore(rows)
+                    .await?;
+            }
+            Ok(())
+        })
+        .await?;
+
+        self.forget_subject(subject).await?;
+        Ok(())
+    }
+
+    pub async fn detach_all_roles<S: PermissionSubject>(&self, subject: &S) -> laravel::Result<()> {
+        self.table(&self.tables.role_assignments)
+            .filter(Self::subject_filter(subject))
+            .delete()
+            .await?;
+        self.forget_subject(subject).await?;
+        Ok(())
+    }
+
+    pub async fn subject_roles<S: PermissionSubject>(&self, subject: &S) -> laravel::Result<Vec<Role>> {
+        let role_id_col = format!("{}.id", self.tables.roles);
+        let assign_role_col = format!("{}.role_id", self.tables.role_assignments);
+        let assign_type_col = format!("{}.subject_type", self.tables.role_assignments);
+        let assign_id_col = format!("{}.subject_id", self.tables.role_assignments);
+        let subject_type = subject.permission_subject_type();
+        let filter = match subject.permission_subject_id() {
+            SubjectId::Int(id) => col(&assign_type_col).eq(subject_type) & col(&assign_id_col).eq(id),
+            SubjectId::Text(id) => {
+                col(&assign_type_col).eq(subject_type) & col(&assign_id_col).eq(id)
+            }
+        };
+
+        self.table(&self.tables.roles)
+            .join(
+                self.tables.role_assignments.clone(),
+                col(&role_id_col).eq(col(&assign_role_col)),
+            )
+            .filter(filter)
+            .order_by(col(&role_id_col).asc())
+            .get::<Role>()
+            .await
+    }
+
+    pub async fn has_role<S: PermissionSubject>(
+        &self,
+        subject: &S,
+        role_name: &str,
+    ) -> laravel::Result<bool> {
+        let role_id_col = format!("{}.id", self.tables.roles);
+        let role_name_col = format!("{}.name", self.tables.roles);
+        let assign_role_col = format!("{}.role_id", self.tables.role_assignments);
+        let assign_type_col = format!("{}.subject_type", self.tables.role_assignments);
+        let assign_id_col = format!("{}.subject_id", self.tables.role_assignments);
+        let subject_type = subject.permission_subject_type();
+        let subject_filter = match subject.permission_subject_id() {
+            SubjectId::Int(id) => col(&assign_type_col).eq(subject_type) & col(&assign_id_col).eq(id),
+            SubjectId::Text(id) => {
+                col(&assign_type_col).eq(subject_type) & col(&assign_id_col).eq(id)
+            }
+        };
+
+        self.table(&self.tables.roles)
+            .join(
+                self.tables.role_assignments.clone(),
+                col(&role_id_col).eq(col(&assign_role_col)),
+            )
+            .filter(subject_filter & col(&role_name_col).eq(role_name))
+            .exists()
+            .await
+    }
+
+    async fn resolve_role_ids<'a>(&self, roles: &[RoleRef<'a>]) -> laravel::Result<Vec<i64>> {
+        let mut ids = Vec::with_capacity(roles.len());
+        for role in roles {
+            match *role {
+                RoleRef::Id(id) => {
+                    let exists = self
+                        .table(&self.tables.roles)
+                        .filter(col("id").eq(id))
+                        .exists()
+                        .await?;
+                    if !exists {
+                        return Err(PermissionError::RoleNotFound(id.to_string()).into());
+                    }
+                    ids.push(id);
+                }
+                RoleRef::Name(name) => {
+                    let id: Option<i64> = self
+                        .table(&self.tables.roles)
+                        .filter(col("name").eq(name))
+                        .value("id")
+                        .await?;
+                    let id = id.ok_or_else(|| PermissionError::RoleNotFound(name.to_owned()))?;
+                    ids.push(id);
+                }
+            }
+        }
+        Ok(ids)
+    }
+
+    fn subject_filter<S: PermissionSubject>(subject: &S) -> db::Condition {
+        let subject_type = subject.permission_subject_type();
+        match subject.permission_subject_id() {
+            SubjectId::Int(id) => col("subject_type").eq(subject_type) & col("subject_id").eq(id),
+            SubjectId::Text(id) => col("subject_type").eq(subject_type) & col("subject_id").eq(id),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Authorization & Caching
+    // -------------------------------------------------------------------------
+
+    pub async fn granted_scopes<S: PermissionSubject>(
+        &self,
+        subject: &S,
+    ) -> laravel::Result<BTreeSet<String>> {
+        let subject_key = Self::subject_cache_key(subject);
+        let role_ids = match self.cache_repo()? {
+            Some(repo) => {
+                let manager = self.clone();
+                let filter = Self::subject_filter(subject);
+                repo.remember(&subject_key, (self.cache_ttl as i64).seconds(), async move || {
+                    manager
+                        .table(&manager.tables.role_assignments)
+                        .filter(filter)
+                        .pluck::<i64>("role_id")
+                        .await
+                })
+                .await?
+            }
+            None => {
+                self.table(&self.tables.role_assignments)
+                    .filter(Self::subject_filter(subject))
+                    .pluck::<i64>("role_id")
+                    .await?
+            }
+        };
+
+        let mut granted = BTreeSet::new();
+        for role_id in role_ids {
+            let role_key = Self::role_cache_key(role_id);
+            let scopes = match self.cache_repo()? {
+                Some(repo) => {
+                    let manager = self.clone();
+                    repo.remember(&role_key, (self.cache_ttl as i64).seconds(), async move || {
+                        manager.load_role_scopes(role_id).await
+                    })
+                    .await?
+                }
+                None => self.load_role_scopes(role_id).await?,
+            };
+            for scope in scopes {
+                granted.insert(scope);
+            }
+        }
+
+        Ok(granted)
+    }
+
+    async fn load_role_scopes(&self, role_id: i64) -> laravel::Result<Vec<String>> {
+        let perm_id_col = format!("{}.id", self.tables.permissions);
+        let pivot_perm_col = format!("{}.permission_id", self.tables.permission_role);
+        let pivot_role_col = format!("{}.role_id", self.tables.permission_role);
+        let scope_col = format!("{}.scope_key", self.tables.permissions);
+
+        self.table(&self.tables.permission_role)
+            .join(
+                self.tables.permissions.clone(),
+                col(&perm_id_col).eq(col(&pivot_perm_col)),
+            )
+            .filter(col(&pivot_role_col).eq(role_id))
+            .pluck::<String>(&scope_col)
+            .await
+    }
+
+    pub async fn allows<S: PermissionSubject>(
+        &self,
+        subject: Option<&S>,
+        req: &PermissionRequirement,
+    ) -> laravel::Result<bool> {
+        self.allows_all(subject, std::slice::from_ref(req)).await
+    }
+
+    pub async fn allows_all<S: PermissionSubject>(
+        &self,
+        subject: Option<&S>,
+        reqs: &[PermissionRequirement],
+    ) -> laravel::Result<bool> {
+        let Some(subject) = subject else {
+            return Ok(false);
+        };
+        if reqs.is_empty() {
+            return Ok(true);
+        }
+        let granted = self.granted_scopes(subject).await?;
+        Ok(reqs.iter().all(|req| granted.contains(&req.scope_key())))
+    }
+
+    pub async fn access<S: PermissionSubject>(
+        &self,
+        subject: Option<&S>,
+        context: &str,
+        module_path: &[&str],
+        op: Operation,
+    ) -> laravel::Result<Access> {
+        let req = PermissionRequirement::new(context, module_path.iter().copied(), op)?;
+        if self.allows(subject, &req).await? {
+            Ok(Access::allow())
+        } else {
+            Ok(Access::deny("This action is unauthorized."))
+        }
+    }
+
+    pub async fn forget_subject<S: PermissionSubject>(&self, subject: &S) -> laravel::Result<()> {
+        if let Some(repo) = self.cache_repo()? {
+            repo.forget(&Self::subject_cache_key(subject)).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn forget_roles(&self, role_ids: &[i64]) -> laravel::Result<()> {
+        if let Some(repo) = self.cache_repo()? {
+            for &role_id in role_ids {
+                repo.forget(&Self::role_cache_key(role_id)).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn subject_cache_key<S: PermissionSubject>(subject: &S) -> String {
+        format!(
+            "saola.permission.subject.{}.{}",
+            subject.permission_subject_type(),
+            subject.permission_subject_id()
+        )
+    }
+
+    fn role_cache_key(role_id: i64) -> String {
+        format!("saola.permission.role.{role_id}")
+    }
+}
