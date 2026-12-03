@@ -28,6 +28,7 @@ pub use schema::{create_permission_tables, drop_permission_tables};
 #[derive(Debug, Clone, Default)]
 pub struct PermissionServiceProvider {
     tables: Option<PermissionTables>,
+    subject_key_type: Option<SubjectKeyType>,
     cache_ttl: Option<u64>,
     registry: RoutePermissionRegistry,
 }
@@ -39,6 +40,11 @@ impl PermissionServiceProvider {
 
     pub fn with_tables(mut self, tables: PermissionTables) -> Self {
         self.tables = Some(tables);
+        self
+    }
+
+    pub fn with_subject_key_type(mut self, key_type: SubjectKeyType) -> Self {
+        self.subject_key_type = Some(key_type);
         self
     }
 
@@ -63,6 +69,9 @@ impl ServiceProvider for PermissionServiceProvider {
         let mut manager = PermissionManager::from_config(&cfg);
         if let Some(tables) = &self.tables {
             manager = manager.with_tables(tables.clone());
+        }
+        if let Some(key_type) = self.subject_key_type {
+            manager = manager.with_subject_key_type(key_type);
         }
         if let Some(ttl) = self.cache_ttl {
             manager = manager.with_cache_ttl(ttl);

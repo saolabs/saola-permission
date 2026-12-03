@@ -3,12 +3,16 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use laravel::auth::Authenticatable;
+use laravel::http::middleware::LimitBody;
 use laravel::http::{IntoResponse, Json, Query, Request, Response, StatusCode};
 use laravel::routing::{Params, Router};
 use laravel::time::Timestamp;
 use laravel::validation::InvalidInput;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
+
+/// Maximum JSON request payload size accepted by permission management endpoints (64 KiB).
+pub const MAX_BODY_BYTES: usize = 65_536;
 
 use crate::manager::PermissionManager;
 use crate::middleware::RequirePermission;
@@ -258,9 +262,12 @@ pub async fn delete_permission(Params(id): Params<i64>) -> laravel::Result<Respo
 pub async fn list_roles() -> laravel::Result<Response> {
     let mgr = resolve_manager().await?;
     let roles = mgr.list_roles().await?;
+    let role_ids: Vec<i64> = roles.iter().map(|role| role.id).collect();
+    let mut perms_by_role = mgr.roles_permission_ids(&role_ids).await?;
+
     let mut out = Vec::with_capacity(roles.len());
     for role in roles {
-        let permission_ids = mgr.role_permission_ids(role.id).await?;
+        let permission_ids = perms_by_role.remove(&role.id).unwrap_or_default();
         out.push(RoleSummaryDto {
             id: role.id,
             name: role.name,
@@ -411,9 +418,11 @@ pub fn mount_routes<U: Authenticatable + PermissionSubject>(router: &mut Router,
         .middleware(perm_read);
     router
         .post("/permissions/sync", sync_catalog)
+        .middleware(LimitBody::bytes(MAX_BODY_BYTES))
         .middleware(perm_create.clone());
     router
         .post("/permissions", register_permission)
+        .middleware(LimitBody::bytes(MAX_BODY_BYTES))
         .middleware(perm_create);
     router
         .delete("/permissions/{id}", delete_permission)
@@ -429,13 +438,18 @@ pub fn mount_routes<U: Authenticatable + PermissionSubject>(router: &mut Router,
         .expect("valid role delete requirement");
 
     router.get("/roles", list_roles).middleware(role_read.clone());
-    router.post("/roles", create_role).middleware(role_create);
+    router
+        .post("/roles", create_role)
+        .middleware(LimitBody::bytes(MAX_BODY_BYTES))
+        .middleware(role_create);
     router.get("/roles/{id}", show_role).middleware(role_read);
     router
         .put("/roles/{id}", update_role)
+        .middleware(LimitBody::bytes(MAX_BODY_BYTES))
         .middleware(role_update.clone());
     router
         .put("/roles/{id}/permissions", sync_role_permissions)
+        .middleware(LimitBody::bytes(MAX_BODY_BYTES))
         .middleware(role_update);
     router.delete("/roles/{id}", delete_role).middleware(role_delete);
 }
@@ -458,6 +472,7 @@ pub fn mount_subject_routes<
         .middleware(role_read);
     router
         .put("/subjects/{subject_id}/roles", sync_subject_roles::<S>)
+        .middleware(LimitBody::bytes(MAX_BODY_BYTES))
         .middleware(role_update);
 }
 
@@ -505,6 +520,12 @@ fn parse_json_body<T: DeserializeOwned>(request: &Request) -> laravel::Result<T>
     let bytes = request
         .content()
         .ok_or_else(|| InvalidInput::new().with("body", "JSON request body is required."))?;
+    if bytes.len() > MAX_BODY_BYTES {
+        return Err(laravel::abort_with(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Permission payload exceeds 64 KiB.",
+        ));
+    }
     serde_json::from_slice(bytes)
         .map_err(|err| InvalidInput::new().with("body", format!("Invalid request payload: {err}")).into())
 }
@@ -513,6 +534,12 @@ fn parse_optional_json_body<T: DeserializeOwned + Default>(request: &Request) ->
     let Some(bytes) = request.content() else {
         return Ok(T::default());
     };
+    if bytes.len() > MAX_BODY_BYTES {
+        return Err(laravel::abort_with(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Permission payload exceeds 64 KiB.",
+        ));
+    }
     if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(T::default());
     }

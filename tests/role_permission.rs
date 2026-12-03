@@ -256,3 +256,50 @@ async fn deleting_permissions_roles_and_polymorphic_subjects_work() -> laravel::
     })
     .await
 }
+
+#[tokio::test]
+async fn deleting_role_invalidates_subject_cache_even_when_role_id_is_reused() -> laravel::Result<()> {
+    let app = create_sqlite(RoutePermissionRegistry::new());
+    migrate_all(&app).await?;
+    let mgr: PermissionManager = manager(&app).await;
+
+    let req_read = PermissionRequirement::new("admin", ["users"], Operation::Read)?;
+    let req_delete = PermissionRequirement::new("admin", ["users"], Operation::Delete)?;
+
+    app.scope(async || {
+        let user = make_user("Binh", "binh@example.com").await?;
+        mgr.sync_catalog(&[req_read.clone(), req_delete.clone()])
+            .await?;
+
+        let temp_role = mgr.create_role("temp-reader", None).await?;
+        mgr.grant_permissions(temp_role.id, "admin", &["users"], &[Operation::Read])
+            .await?;
+        mgr.assign_roles(&user, &[RoleRef::from(&temp_role)]).await?;
+
+        // Warm subject & role caches
+        assert!(mgr.allows(Some(&user), &req_read).await?);
+
+        // Delete temp_role and re-insert a new role with the exact same id (e.g. sequence reset / import)
+        let old_id = temp_role.id;
+        mgr.delete_role(old_id).await?;
+        assert!(!mgr.allows(Some(&user), &req_read).await?);
+
+        laravel::db::table("roles")
+            .insert(laravel::db::values! {
+                id: old_id,
+                name: "reused-destroyer",
+            })
+            .await?;
+        mgr.grant_permissions(old_id, "admin", &["users"], &[Operation::Delete])
+            .await?;
+
+        // Previously assigned subject MUST NOT inherit the newly created role's permissions!
+        assert!(
+            !mgr.allows(Some(&user), &req_delete).await?,
+            "stale subject cache must not inherit permissions from reused role_id"
+        );
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}

@@ -1,11 +1,11 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use laravel::auth::Access;
 use laravel::cache::{self, Repository};
 use laravel::db::{self, AnyTransaction, Builder, col, values};
 use laravel::time::ToSpan;
 
-use crate::config::{PermissionConfig, PermissionTables};
+use crate::config::{PermissionConfig, PermissionTables, SubjectKeyType};
 use crate::models::{PermissionRecord, PermissionSubject, Role, RoleRef, SubjectId};
 use crate::operation::Operation;
 use crate::requirement::{PermissionError, PermissionRequirement};
@@ -14,6 +14,7 @@ use crate::requirement::{PermissionError, PermissionRequirement};
 #[derive(Debug, Clone)]
 pub struct PermissionManager {
     pub tables: PermissionTables,
+    pub subject_key_type: SubjectKeyType,
     pub connection: Option<String>,
     pub cache_store: Option<String>,
     pub cache_ttl: u64,
@@ -23,6 +24,7 @@ impl Default for PermissionManager {
     fn default() -> Self {
         Self {
             tables: PermissionTables::default(),
+            subject_key_type: SubjectKeyType::Int,
             connection: None,
             cache_store: None,
             cache_ttl: 300,
@@ -34,6 +36,7 @@ impl PermissionManager {
     pub fn from_config(config: &PermissionConfig) -> Self {
         Self {
             tables: config.tables(),
+            subject_key_type: config.parsed_subject_key_type(),
             connection: (!config.connection.trim().is_empty()).then(|| config.connection.clone()),
             cache_store: (!config.cache_store.trim().is_empty())
                 .then(|| config.cache_store.clone()),
@@ -43,6 +46,11 @@ impl PermissionManager {
 
     pub fn with_tables(mut self, tables: PermissionTables) -> Self {
         self.tables = tables;
+        self
+    }
+
+    pub fn with_subject_key_type(mut self, key_type: SubjectKeyType) -> Self {
+        self.subject_key_type = key_type;
         self
     }
 
@@ -381,6 +389,31 @@ impl PermissionManager {
         Ok(ids)
     }
 
+    pub async fn roles_permission_ids(
+        &self,
+        role_ids: &[i64],
+    ) -> laravel::Result<BTreeMap<i64, Vec<i64>>> {
+        let mut grouped: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        if role_ids.is_empty() {
+            return Ok(grouped);
+        }
+
+        let pairs = self
+            .table(&self.tables.permission_role)
+            .select(("role_id", "permission_id"))
+            .filter(col("role_id").is_in(role_ids.to_vec()))
+            .get::<(i64, i64)>()
+            .await?;
+
+        for (role_id, permission_id) in pairs {
+            grouped.entry(role_id).or_default().push(permission_id);
+        }
+        for ids in grouped.values_mut() {
+            ids.sort_unstable();
+        }
+        Ok(grouped)
+    }
+
     pub async fn sync_role_permission_ids(
         &self,
         role_id: i64,
@@ -420,6 +453,7 @@ impl PermissionManager {
     }
 
     pub async fn delete_role(&self, role_id: i64) -> laravel::Result<()> {
+        let affected_subjects = self.load_role_subject_keys(role_id).await?;
         let manager = self.clone();
         self.run_tx(async move |_tx| {
             manager
@@ -442,7 +476,48 @@ impl PermissionManager {
         .await?;
 
         self.forget_roles(&[role_id]).await?;
+        if let Some(repo) = self.cache_repo()? {
+            for subject_cache_key in &affected_subjects {
+                repo.forget(subject_cache_key).await?;
+            }
+        }
         Ok(())
+    }
+
+    async fn load_role_subject_keys(&self, role_id: i64) -> laravel::Result<Vec<String>> {
+        let query = self
+            .table(&self.tables.role_assignments)
+            .select(("subject_type", "subject_id"))
+            .filter(col("role_id").eq(role_id));
+
+        let pairs: Vec<(String, String)> = match self.subject_key_type {
+            SubjectKeyType::Int => query
+                .get::<(String, i64)>()
+                .await?
+                .into_iter()
+                .map(|(subject_type, id)| (subject_type, id.to_string()))
+                .collect(),
+            SubjectKeyType::Uuid => query
+                .get::<(String, laravel::str::Uuid)>()
+                .await?
+                .into_iter()
+                .map(|(subject_type, id)| (subject_type, id.to_string()))
+                .collect(),
+            SubjectKeyType::Ulid => query
+                .get::<(String, laravel::str::Ulid)>()
+                .await?
+                .into_iter()
+                .map(|(subject_type, id)| (subject_type, id.to_string()))
+                .collect(),
+            SubjectKeyType::String => query.get::<(String, String)>().await?,
+        };
+
+        Ok(pairs
+            .into_iter()
+            .map(|(subject_type, subject_id)| {
+                format!("saola.permission.subject.{subject_type}.{subject_id}")
+            })
+            .collect())
     }
 
     pub async fn grant_permissions(
