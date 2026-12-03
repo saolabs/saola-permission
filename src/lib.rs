@@ -1,4 +1,5 @@
 pub mod config;
+pub mod http;
 pub mod manager;
 pub mod middleware;
 pub mod models;
@@ -13,6 +14,7 @@ use laravel::container::Registrar;
 use laravel::foundation::ServiceProvider;
 
 pub use config::{PermissionConfig, PermissionTables, SubjectKeyType};
+pub use http::SubjectResolver;
 pub use manager::PermissionManager;
 pub use middleware::RequirePermission;
 pub use models::{PermissionRecord, PermissionSubject, Role, RoleRef, SubjectId};
@@ -80,7 +82,7 @@ pub mod prelude {
         AllowedRoutes, Operation, PermissionConfig, PermissionError, PermissionManager,
         PermissionRecord, PermissionRequirement, PermissionServiceProvider, PermissionSubject,
         PermissionTables, RequirePermission, Role, RoleRef, RouteAccess, RoutePermissionEntry,
-        RoutePermissionRegistry, ScopeBuilder, SubjectId, SubjectKeyType,
+        RoutePermissionRegistry, ScopeBuilder, SubjectId, SubjectKeyType, SubjectResolver,
         create_permission_tables, drop_permission_tables,
     };
 }

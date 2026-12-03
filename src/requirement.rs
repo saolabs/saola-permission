@@ -15,6 +15,10 @@ pub enum PermissionError {
     InvalidOperation(String),
     #[error("Permission not registered: {0}")]
     PermissionNotFound(String),
+    #[error("Role name must contain 1 to 255 bytes.")]
+    InvalidRoleName,
+    #[error("Role already exists: {0}")]
+    RoleAlreadyExists(String),
     #[error("Role not found: {0}")]
     RoleNotFound(String),
     #[error("can_route(): unknown route [{0}].")]

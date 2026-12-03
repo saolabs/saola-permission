@@ -177,15 +177,58 @@ impl PermissionManager {
         Ok(())
     }
 
+    pub async fn list_permissions(
+        &self,
+        context: Option<&str>,
+    ) -> laravel::Result<Vec<PermissionRecord>> {
+        let mut query = self.table(&self.tables.permissions);
+        if let Some(ctx) = context.map(str::trim).filter(|s| !s.is_empty()) {
+            query = query.filter(col("context").eq(ctx));
+        }
+        query
+            .order_by(col("context").asc())
+            .order_by(col("module_path").asc())
+            .order_by(col("operation").asc())
+            .order_by(col("id").asc())
+            .get::<PermissionRecord>()
+            .await
+    }
+
+    pub async fn find_permission(&self, permission_id: i64) -> laravel::Result<Option<PermissionRecord>> {
+        self.table(&self.tables.permissions)
+            .filter(col("id").eq(permission_id))
+            .first::<PermissionRecord>()
+            .await
+    }
+
     // -------------------------------------------------------------------------
     // Roles
     // -------------------------------------------------------------------------
+
+    pub async fn list_roles(&self) -> laravel::Result<Vec<Role>> {
+        self.table(&self.tables.roles)
+            .order_by(col("id").asc())
+            .get::<Role>()
+            .await
+    }
+
+    pub async fn find_role(&self, role_id: i64) -> laravel::Result<Option<Role>> {
+        self.table(&self.tables.roles)
+            .filter(col("id").eq(role_id))
+            .first::<Role>()
+            .await
+    }
 
     pub async fn create_role(
         &self,
         name: &str,
         description: Option<&str>,
     ) -> laravel::Result<Role> {
+        let name = normalize_role_name(name)?;
+        if self.find_role_by_name(name).await?.is_some() {
+            return Err(PermissionError::RoleAlreadyExists(name.to_owned()).into());
+        }
+
         let now = laravel::now();
         let id = self
             .table(&self.tables.roles)
@@ -200,11 +243,91 @@ impl PermissionManager {
             )
             .await?;
 
-        self.table(&self.tables.roles)
-            .filter(col("id").eq(id))
-            .first::<Role>()
+        self.find_role(id)
             .await?
             .ok_or_else(|| laravel::Error::msg("Inserted role record could not be loaded"))
+    }
+
+    pub async fn create_role_with_permissions(
+        &self,
+        name: &str,
+        description: Option<&str>,
+        permission_ids: &[i64],
+    ) -> laravel::Result<Role> {
+        let name = normalize_role_name(name)?.to_owned();
+        if self.find_role_by_name(&name).await?.is_some() {
+            return Err(PermissionError::RoleAlreadyExists(name).into());
+        }
+
+        let unique_perm_ids = self.verify_permission_ids(permission_ids).await?;
+        let description = description.map(str::to_owned);
+        let manager = self.clone();
+
+        let role_id = self
+            .run_tx(async move |_tx| {
+                let now = laravel::now();
+                let id = manager
+                    .table(&manager.tables.roles)
+                    .insert_get_id(
+                        values! {
+                            name: name.as_str(),
+                            description: description.as_deref(),
+                            created_at: &now,
+                            updated_at: &now,
+                        },
+                        "id",
+                    )
+                    .await?;
+
+                if !unique_perm_ids.is_empty() {
+                    let rows: Vec<_> = unique_perm_ids
+                        .iter()
+                        .map(|&pid| values! { permission_id: pid, role_id: id })
+                        .collect();
+                    manager
+                        .table(&manager.tables.permission_role)
+                        .insert_or_ignore(rows)
+                        .await?;
+                }
+
+                Ok(id)
+            })
+            .await?;
+
+        self.find_role(role_id)
+            .await?
+            .ok_or_else(|| laravel::Error::msg("Inserted role record could not be loaded"))
+    }
+
+    pub async fn update_role(
+        &self,
+        role_id: i64,
+        name: &str,
+        description: Option<&str>,
+    ) -> laravel::Result<Role> {
+        let name = normalize_role_name(name)?;
+        if self.find_role(role_id).await?.is_none() {
+            return Err(PermissionError::RoleNotFound(role_id.to_string()).into());
+        }
+        if let Some(existing) = self.find_role_by_name(name).await?
+            && existing.id != role_id
+        {
+            return Err(PermissionError::RoleAlreadyExists(name.to_owned()).into());
+        }
+
+        let now = laravel::now();
+        self.table(&self.tables.roles)
+            .filter(col("id").eq(role_id))
+            .update(values! {
+                name: name,
+                description: description,
+                updated_at: &now,
+            })
+            .await?;
+
+        self.find_role(role_id)
+            .await?
+            .ok_or_else(|| laravel::Error::msg("Updated role record could not be loaded"))
     }
 
     pub async fn first_or_create_role(
@@ -212,10 +335,11 @@ impl PermissionManager {
         name: &str,
         description: Option<&str>,
     ) -> laravel::Result<Role> {
-        if let Some(role) = self.find_role_by_name(name).await? {
+        let normalized = normalize_role_name(name)?;
+        if let Some(role) = self.find_role_by_name(normalized).await? {
             return Ok(role);
         }
-        self.create_role(name, description).await
+        self.create_role(normalized, description).await
     }
 
     pub async fn find_role_by_name(&self, name: &str) -> laravel::Result<Option<Role>> {
@@ -223,6 +347,76 @@ impl PermissionManager {
             .filter(col("name").eq(name))
             .first::<Role>()
             .await
+    }
+
+    pub async fn role_permissions(&self, role_id: i64) -> laravel::Result<Vec<PermissionRecord>> {
+        let perm_id_col = format!("{}.id", self.tables.permissions);
+        let pivot_perm_col = format!("{}.permission_id", self.tables.permission_role);
+        let pivot_role_col = format!("{}.role_id", self.tables.permission_role);
+        let ctx_col = format!("{}.context", self.tables.permissions);
+        let path_col = format!("{}.module_path", self.tables.permissions);
+        let op_col = format!("{}.operation", self.tables.permissions);
+
+        self.table(&self.tables.permissions)
+            .join(
+                self.tables.permission_role.clone(),
+                col(&perm_id_col).eq(col(&pivot_perm_col)),
+            )
+            .filter(col(&pivot_role_col).eq(role_id))
+            .order_by(col(&ctx_col).asc())
+            .order_by(col(&path_col).asc())
+            .order_by(col(&op_col).asc())
+            .order_by(col(&perm_id_col).asc())
+            .get::<PermissionRecord>()
+            .await
+    }
+
+    pub async fn role_permission_ids(&self, role_id: i64) -> laravel::Result<Vec<i64>> {
+        let mut ids: Vec<i64> = self
+            .table(&self.tables.permission_role)
+            .filter(col("role_id").eq(role_id))
+            .pluck::<i64>("permission_id")
+            .await?;
+        ids.sort_unstable();
+        Ok(ids)
+    }
+
+    pub async fn sync_role_permission_ids(
+        &self,
+        role_id: i64,
+        permission_ids: &[i64],
+    ) -> laravel::Result<Vec<PermissionRecord>> {
+        if self.find_role(role_id).await?.is_none() {
+            return Err(PermissionError::RoleNotFound(role_id.to_string()).into());
+        }
+
+        let unique_ids = self.verify_permission_ids(permission_ids).await?;
+        let manager = self.clone();
+
+        self.run_tx(async move |_tx| {
+            manager
+                .table(&manager.tables.permission_role)
+                .filter(col("role_id").eq(role_id))
+                .delete()
+                .await?;
+
+            if !unique_ids.is_empty() {
+                let rows: Vec<_> = unique_ids
+                    .iter()
+                    .map(|&pid| values! { permission_id: pid, role_id: role_id })
+                    .collect();
+                manager
+                    .table(&manager.tables.permission_role)
+                    .insert_or_ignore(rows)
+                    .await?;
+            }
+
+            Ok(())
+        })
+        .await?;
+
+        self.forget_roles(&[role_id]).await?;
+        self.role_permissions(role_id).await
     }
 
     pub async fn delete_role(&self, role_id: i64) -> laravel::Result<()> {
@@ -258,6 +452,9 @@ impl PermissionManager {
         module_path: &[&str],
         ops: &[Operation],
     ) -> laravel::Result<()> {
+        if self.find_role(role_id).await?.is_none() {
+            return Err(PermissionError::RoleNotFound(role_id.to_string()).into());
+        }
         let perm_ids = self.resolve_permission_ids(context, module_path, ops).await?;
         if !perm_ids.is_empty() {
             let rows: Vec<_> = perm_ids
@@ -279,6 +476,9 @@ impl PermissionManager {
         module_path: &[&str],
         ops: &[Operation],
     ) -> laravel::Result<()> {
+        if self.find_role(role_id).await?.is_none() {
+            return Err(PermissionError::RoleNotFound(role_id.to_string()).into());
+        }
         let perm_ids = self.resolve_permission_ids(context, module_path, ops).await?;
         if !perm_ids.is_empty() {
             self.table(&self.tables.permission_role)
@@ -299,6 +499,9 @@ impl PermissionManager {
         module_path: &[&str],
         ops: &[Operation],
     ) -> laravel::Result<()> {
+        if self.find_role(role_id).await?.is_none() {
+            return Err(PermissionError::RoleNotFound(role_id.to_string()).into());
+        }
         let scope = PermissionRequirement::new(context, module_path.iter().copied(), Operation::Access)?;
         let target_ids = self.resolve_permission_ids(context, module_path, ops).await?;
 
@@ -378,6 +581,20 @@ impl PermissionManager {
             ids.push(id);
         }
         Ok(ids)
+    }
+
+    async fn verify_permission_ids(&self, permission_ids: &[i64]) -> laravel::Result<Vec<i64>> {
+        let mut seen = BTreeSet::new();
+        let mut ordered = Vec::with_capacity(permission_ids.len());
+        for &pid in permission_ids {
+            if seen.insert(pid) {
+                if self.find_permission(pid).await?.is_none() {
+                    return Err(PermissionError::PermissionNotFound(pid.to_string()).into());
+                }
+                ordered.push(pid);
+            }
+        }
+        Ok(ordered)
     }
 
     // -------------------------------------------------------------------------
@@ -720,4 +937,12 @@ impl PermissionManager {
     fn role_cache_key(role_id: i64) -> String {
         format!("saola.permission.role.{role_id}")
     }
+}
+
+fn normalize_role_name(name: &str) -> Result<&str, PermissionError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 {
+        return Err(PermissionError::InvalidRoleName);
+    }
+    Ok(trimmed)
 }
