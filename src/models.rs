@@ -1,5 +1,6 @@
 use std::fmt;
 
+use laravel::str::Uuid;
 use laravel::db::FromRow;
 use laravel::time::Timestamp;
 use serde::Serialize;
@@ -9,7 +10,7 @@ use crate::requirement::{PermissionError, PermissionRequirement};
 
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct Role {
-    pub id: i64,
+    pub id: Uuid,
     pub name: String,
     pub description: Option<String>,
     pub created_at: Option<Timestamp>,
@@ -18,7 +19,7 @@ pub struct Role {
 
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct PermissionRecord {
-    pub id: i64,
+    pub id: Uuid,
     pub scope_key: String,
     pub context: String,
     pub module_path: String,
@@ -65,12 +66,12 @@ pub trait PermissionSubject: Send + Sync {
 
 #[derive(Debug, Clone, Copy)]
 pub enum RoleRef<'a> {
-    Id(i64),
+    Id(Uuid),
     Name(&'a str),
 }
 
-impl<'a> From<i64> for RoleRef<'a> {
-    fn from(id: i64) -> Self {
+impl<'a> From<Uuid> for RoleRef<'a> {
+    fn from(id: Uuid) -> Self {
         Self::Id(id)
     }
 }

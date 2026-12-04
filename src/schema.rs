@@ -11,7 +11,7 @@ pub async fn create_permission_tables(
 ) -> laravel::Result<()> {
     tx.schema()
         .create(&tables.roles, |table| {
-            table.id();
+            table.uuid("id").primary();
             table.string("name").unique();
             table.string("description").nullable();
             table.timestamps();
@@ -20,7 +20,7 @@ pub async fn create_permission_tables(
 
     tx.schema()
         .create(&tables.permissions, |table| {
-            table.id();
+            table.uuid("id").primary();
             table.string("scope_key").length(64).unique();
             table.string("context").length(64);
             table.string("module_path").length(512);
@@ -33,11 +33,11 @@ pub async fn create_permission_tables(
     tx.schema()
         .create(&tables.permission_role, |table| {
             table
-                .foreign_id("permission_id")
+                .foreign_uuid("permission_id")
                 .references(&tables.permissions)
                 .cascade_on_delete();
             table
-                .foreign_id("role_id")
+                .foreign_uuid("role_id")
                 .references(&tables.roles)
                 .cascade_on_delete();
             table.primary(["permission_id", "role_id"]);
@@ -47,7 +47,7 @@ pub async fn create_permission_tables(
     tx.schema()
         .create(&tables.role_assignments, |table| {
             table
-                .foreign_id("role_id")
+                .foreign_uuid("role_id")
                 .references(&tables.roles)
                 .cascade_on_delete();
             table.string("subject_type");

@@ -2,8 +2,8 @@ use laravel::config::Section;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SubjectKeyType {
-    #[default]
     Int,
+    #[default]
     Uuid,
     Ulid,
     String,
@@ -12,10 +12,10 @@ pub enum SubjectKeyType {
 impl SubjectKeyType {
     pub fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "uuid" => Self::Uuid,
+            "int" | "integer" => Self::Int,
             "ulid" => Self::Ulid,
             "string" => Self::String,
-            _ => Self::Int,
+            _ => Self::Uuid,
         }
     }
 }

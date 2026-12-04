@@ -1,3 +1,4 @@
+use laravel::str::Uuid;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -62,7 +63,7 @@ impl<S: PermissionSubject + 'static> SubjectResolver<S> {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PermissionDto {
-    pub id: i64,
+    pub id: Uuid,
     pub scope_key: String,
     pub context: String,
     pub module_path: Vec<String>,
@@ -92,20 +93,20 @@ impl TryFrom<PermissionRecord> for PermissionDto {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RoleSummaryDto {
-    pub id: i64,
+    pub id: Uuid,
     pub name: String,
     pub description: Option<String>,
-    pub permission_ids: Vec<i64>,
+    pub permission_ids: Vec<Uuid>,
     pub created_at: Option<Timestamp>,
     pub updated_at: Option<Timestamp>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RoleDetailDto {
-    pub id: i64,
+    pub id: Uuid,
     pub name: String,
     pub description: Option<String>,
-    pub permission_ids: Vec<i64>,
+    pub permission_ids: Vec<Uuid>,
     pub permissions: Vec<PermissionDto>,
     pub created_at: Option<Timestamp>,
     pub updated_at: Option<Timestamp>,
@@ -148,7 +149,7 @@ pub struct CreateRoleBody {
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
-    pub permission_ids: Option<Vec<i64>>,
+    pub permission_ids: Option<Vec<Uuid>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -162,7 +163,7 @@ pub struct UpdateRoleBody {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SyncByIdsBody {
-    pub permission_ids: Vec<i64>,
+    pub permission_ids: Vec<Uuid>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -184,7 +185,7 @@ pub enum SyncRolePermissionsBody {
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 pub enum RoleRefInput {
-    Id(i64),
+    Id(Uuid),
     Name(String),
 }
 
@@ -249,7 +250,7 @@ pub async fn sync_catalog(request: Request) -> laravel::Result<Response> {
 }
 
 /// Deletes a registered permission and invalidates affected role caches.
-pub async fn delete_permission(Params(id): Params<i64>) -> laravel::Result<Response> {
+pub async fn delete_permission(Params(id): Params<Uuid>) -> laravel::Result<Response> {
     let mgr = resolve_manager().await?;
     if mgr.find_permission(id).await?.is_none() {
         return Err(laravel::abort(404));
@@ -262,7 +263,7 @@ pub async fn delete_permission(Params(id): Params<i64>) -> laravel::Result<Respo
 pub async fn list_roles() -> laravel::Result<Response> {
     let mgr = resolve_manager().await?;
     let roles = mgr.list_roles().await?;
-    let role_ids: Vec<i64> = roles.iter().map(|role| role.id).collect();
+    let role_ids: Vec<Uuid> = roles.iter().map(|role| role.id).collect();
     let mut perms_by_role = mgr.roles_permission_ids(&role_ids).await?;
 
     let mut out = Vec::with_capacity(roles.len());
@@ -303,7 +304,7 @@ pub async fn create_role(request: Request) -> laravel::Result<Response> {
 }
 
 /// Shows one role with its expanded permission DTOs.
-pub async fn show_role(Params(id): Params<i64>) -> laravel::Result<Response> {
+pub async fn show_role(Params(id): Params<Uuid>) -> laravel::Result<Response> {
     let mgr = resolve_manager().await?;
     let role = mgr.find_role(id).await?.ok_or_else(|| laravel::abort(404))?;
     let detail = load_role_detail(&mgr, role).await?;
@@ -311,7 +312,7 @@ pub async fn show_role(Params(id): Params<i64>) -> laravel::Result<Response> {
 }
 
 /// Updates a role's name and description.
-pub async fn update_role(Params(id): Params<i64>, request: Request) -> laravel::Result<Response> {
+pub async fn update_role(Params(id): Params<Uuid>, request: Request) -> laravel::Result<Response> {
     let body: UpdateRoleBody = parse_json_body(&request)?;
     let mgr = resolve_manager().await?;
     let role = mgr
@@ -323,7 +324,7 @@ pub async fn update_role(Params(id): Params<i64>, request: Request) -> laravel::
 }
 
 /// Deletes a role and invalidates its permission cache.
-pub async fn delete_role(Params(id): Params<i64>) -> laravel::Result<Response> {
+pub async fn delete_role(Params(id): Params<Uuid>) -> laravel::Result<Response> {
     let mgr = resolve_manager().await?;
     if mgr.find_role(id).await?.is_none() {
         return Err(laravel::abort(404));
@@ -334,7 +335,7 @@ pub async fn delete_role(Params(id): Params<i64>) -> laravel::Result<Response> {
 
 /// Replaces permissions on a role either by full `permission_ids` list or by one `(context, module_path, operations)` scope.
 pub async fn sync_role_permissions(
-    Params(id): Params<i64>,
+    Params(id): Params<Uuid>,
     request: Request,
 ) -> laravel::Result<Response> {
     let body: SyncRolePermissionsBody = parse_json_body(&request)?;

@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use laravel::str::Uuid;
 use laravel::auth::Access;
 use laravel::cache::{self, Repository};
 use laravel::db::{self, AnyTransaction, Builder, col, values};
@@ -116,10 +117,12 @@ impl PermissionManager {
         let now = laravel::now();
         let encoded_path = req.encoded_path();
         let op_str = req.operation.as_str();
-        let id = self
+        let id = laravel::str::uuid7();
+self
             .table(&self.tables.permissions)
-            .insert_get_id(
+            .insert(
                 values! {
+                    id: id,
                     scope_key: &scope_key,
                     context: &req.context,
                     module_path: &encoded_path,
@@ -128,7 +131,6 @@ impl PermissionManager {
                     created_at: &now,
                     updated_at: &now,
                 },
-                "id",
             )
             .await?;
 
@@ -158,11 +160,11 @@ impl PermissionManager {
         .await
     }
 
-    pub async fn delete_permission(&self, permission_id: i64) -> laravel::Result<()> {
-        let role_ids: Vec<i64> = self
+    pub async fn delete_permission(&self, permission_id: Uuid) -> laravel::Result<()> {
+        let role_ids: Vec<Uuid> = self
             .table(&self.tables.permission_role)
             .filter(col("permission_id").eq(permission_id))
-            .pluck::<i64>("role_id")
+            .pluck::<Uuid>("role_id")
             .await?;
 
         let manager = self.clone();
@@ -202,7 +204,7 @@ impl PermissionManager {
             .await
     }
 
-    pub async fn find_permission(&self, permission_id: i64) -> laravel::Result<Option<PermissionRecord>> {
+    pub async fn find_permission(&self, permission_id: Uuid) -> laravel::Result<Option<PermissionRecord>> {
         self.table(&self.tables.permissions)
             .filter(col("id").eq(permission_id))
             .first::<PermissionRecord>()
@@ -220,7 +222,7 @@ impl PermissionManager {
             .await
     }
 
-    pub async fn find_role(&self, role_id: i64) -> laravel::Result<Option<Role>> {
+    pub async fn find_role(&self, role_id: Uuid) -> laravel::Result<Option<Role>> {
         self.table(&self.tables.roles)
             .filter(col("id").eq(role_id))
             .first::<Role>()
@@ -238,16 +240,17 @@ impl PermissionManager {
         }
 
         let now = laravel::now();
-        let id = self
+        let id = laravel::str::uuid7();
+self
             .table(&self.tables.roles)
-            .insert_get_id(
+            .insert(
                 values! {
+                    id: id,
                     name: name,
                     description: description,
                     created_at: &now,
                     updated_at: &now,
                 },
-                "id",
             )
             .await?;
 
@@ -260,7 +263,7 @@ impl PermissionManager {
         &self,
         name: &str,
         description: Option<&str>,
-        permission_ids: &[i64],
+        permission_ids: &[Uuid],
     ) -> laravel::Result<Role> {
         let name = normalize_role_name(name)?.to_owned();
         if self.find_role_by_name(&name).await?.is_some() {
@@ -274,16 +277,17 @@ impl PermissionManager {
         let role_id = self
             .run_tx(async move |_tx| {
                 let now = laravel::now();
-                let id = manager
+                let id = laravel::str::uuid7();
+manager
                     .table(&manager.tables.roles)
-                    .insert_get_id(
+                    .insert(
                         values! {
+                            id: id,
                             name: name.as_str(),
                             description: description.as_deref(),
                             created_at: &now,
                             updated_at: &now,
                         },
-                        "id",
                     )
                     .await?;
 
@@ -309,7 +313,7 @@ impl PermissionManager {
 
     pub async fn update_role(
         &self,
-        role_id: i64,
+        role_id: Uuid,
         name: &str,
         description: Option<&str>,
     ) -> laravel::Result<Role> {
@@ -357,7 +361,7 @@ impl PermissionManager {
             .await
     }
 
-    pub async fn role_permissions(&self, role_id: i64) -> laravel::Result<Vec<PermissionRecord>> {
+    pub async fn role_permissions(&self, role_id: Uuid) -> laravel::Result<Vec<PermissionRecord>> {
         let perm_id_col = format!("{}.id", self.tables.permissions);
         let pivot_perm_col = format!("{}.permission_id", self.tables.permission_role);
         let pivot_role_col = format!("{}.role_id", self.tables.permission_role);
@@ -379,11 +383,11 @@ impl PermissionManager {
             .await
     }
 
-    pub async fn role_permission_ids(&self, role_id: i64) -> laravel::Result<Vec<i64>> {
-        let mut ids: Vec<i64> = self
+    pub async fn role_permission_ids(&self, role_id: Uuid) -> laravel::Result<Vec<Uuid>> {
+        let mut ids: Vec<Uuid> = self
             .table(&self.tables.permission_role)
             .filter(col("role_id").eq(role_id))
-            .pluck::<i64>("permission_id")
+            .pluck::<Uuid>("permission_id")
             .await?;
         ids.sort_unstable();
         Ok(ids)
@@ -391,9 +395,9 @@ impl PermissionManager {
 
     pub async fn roles_permission_ids(
         &self,
-        role_ids: &[i64],
-    ) -> laravel::Result<BTreeMap<i64, Vec<i64>>> {
-        let mut grouped: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+        role_ids: &[Uuid],
+    ) -> laravel::Result<BTreeMap<Uuid, Vec<Uuid>>> {
+        let mut grouped: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
         if role_ids.is_empty() {
             return Ok(grouped);
         }
@@ -402,7 +406,7 @@ impl PermissionManager {
             .table(&self.tables.permission_role)
             .select(("role_id", "permission_id"))
             .filter(col("role_id").is_in(role_ids.to_vec()))
-            .get::<(i64, i64)>()
+            .get::<(Uuid, Uuid)>()
             .await?;
 
         for (role_id, permission_id) in pairs {
@@ -416,8 +420,8 @@ impl PermissionManager {
 
     pub async fn sync_role_permission_ids(
         &self,
-        role_id: i64,
-        permission_ids: &[i64],
+        role_id: Uuid,
+        permission_ids: &[Uuid],
     ) -> laravel::Result<Vec<PermissionRecord>> {
         if self.find_role(role_id).await?.is_none() {
             return Err(PermissionError::RoleNotFound(role_id.to_string()).into());
@@ -452,7 +456,7 @@ impl PermissionManager {
         self.role_permissions(role_id).await
     }
 
-    pub async fn delete_role(&self, role_id: i64) -> laravel::Result<()> {
+    pub async fn delete_role(&self, role_id: Uuid) -> laravel::Result<()> {
         let affected_subjects = self.load_role_subject_keys(role_id).await?;
         let manager = self.clone();
         self.run_tx(async move |_tx| {
@@ -484,7 +488,7 @@ impl PermissionManager {
         Ok(())
     }
 
-    async fn load_role_subject_keys(&self, role_id: i64) -> laravel::Result<Vec<String>> {
+    async fn load_role_subject_keys(&self, role_id: Uuid) -> laravel::Result<Vec<String>> {
         let query = self
             .table(&self.tables.role_assignments)
             .select(("subject_type", "subject_id"))
@@ -522,7 +526,7 @@ impl PermissionManager {
 
     pub async fn grant_permissions(
         &self,
-        role_id: i64,
+        role_id: Uuid,
         context: &str,
         module_path: &[&str],
         ops: &[Operation],
@@ -546,7 +550,7 @@ impl PermissionManager {
 
     pub async fn revoke_permissions(
         &self,
-        role_id: i64,
+        role_id: Uuid,
         context: &str,
         module_path: &[&str],
         ops: &[Operation],
@@ -569,7 +573,7 @@ impl PermissionManager {
     /// other modules and contexts. Fails atomically if any requested operation is unregistered.
     pub async fn sync_role_permissions(
         &self,
-        role_id: i64,
+        role_id: Uuid,
         context: &str,
         module_path: &[&str],
         ops: &[Operation],
@@ -581,7 +585,7 @@ impl PermissionManager {
         let target_ids = self.resolve_permission_ids(context, module_path, ops).await?;
 
         let manager = self.clone();
-        let target_set: BTreeSet<i64> = target_ids.iter().copied().collect();
+        let target_set: BTreeSet<Uuid> = target_ids.iter().copied().collect();
         let scope_context = scope.context.clone();
         let scope_path = scope.encoded_path();
 
@@ -592,7 +596,7 @@ impl PermissionManager {
             let ctx_col = format!("{}.context", manager.tables.permissions);
             let path_col = format!("{}.module_path", manager.tables.permissions);
 
-            let existing: Vec<i64> = manager
+            let existing: Vec<Uuid> = manager
                 .table(&manager.tables.permission_role)
                 .join(
                     manager.tables.permissions.clone(),
@@ -603,10 +607,10 @@ impl PermissionManager {
                         & col(&ctx_col).eq(&scope_context)
                         & col(&path_col).eq(&scope_path),
                 )
-                .pluck::<i64>(&pivot_perm_col)
+                .pluck::<Uuid>(&pivot_perm_col)
                 .await?;
 
-            let to_detach: Vec<i64> = existing
+            let to_detach: Vec<Uuid> = existing
                 .into_iter()
                 .filter(|id| !target_set.contains(id))
                 .collect();
@@ -642,12 +646,12 @@ impl PermissionManager {
         context: &str,
         module_path: &[&str],
         ops: &[Operation],
-    ) -> laravel::Result<Vec<i64>> {
+    ) -> laravel::Result<Vec<Uuid>> {
         let mut ids = Vec::with_capacity(ops.len());
         for &op in ops {
             let req = PermissionRequirement::new(context, module_path.iter().copied(), op)?;
             let scope_key = req.scope_key();
-            let id: Option<i64> = self
+            let id: Option<Uuid> = self
                 .table(&self.tables.permissions)
                 .filter(col("scope_key").eq(&scope_key))
                 .value("id")
@@ -658,7 +662,7 @@ impl PermissionManager {
         Ok(ids)
     }
 
-    async fn verify_permission_ids(&self, permission_ids: &[i64]) -> laravel::Result<Vec<i64>> {
+    async fn verify_permission_ids(&self, permission_ids: &[Uuid]) -> laravel::Result<Vec<Uuid>> {
         let mut seen = BTreeSet::new();
         let mut ordered = Vec::with_capacity(permission_ids.len());
         for &pid in permission_ids {
@@ -845,7 +849,7 @@ impl PermissionManager {
             .await
     }
 
-    async fn resolve_role_ids<'a>(&self, roles: &[RoleRef<'a>]) -> laravel::Result<Vec<i64>> {
+    async fn resolve_role_ids<'a>(&self, roles: &[RoleRef<'a>]) -> laravel::Result<Vec<Uuid>> {
         let mut ids = Vec::with_capacity(roles.len());
         for role in roles {
             match *role {
@@ -861,7 +865,7 @@ impl PermissionManager {
                     ids.push(id);
                 }
                 RoleRef::Name(name) => {
-                    let id: Option<i64> = self
+                    let id: Option<Uuid> = self
                         .table(&self.tables.roles)
                         .filter(col("name").eq(name))
                         .value("id")
@@ -911,7 +915,7 @@ impl PermissionManager {
                     manager
                         .table(&manager.tables.role_assignments)
                         .filter(filter)
-                        .pluck::<i64>("role_id")
+                        .pluck::<Uuid>("role_id")
                         .await
                 })
                 .await?
@@ -919,7 +923,7 @@ impl PermissionManager {
             None => {
                 self.table(&self.tables.role_assignments)
                     .filter(self.subject_filter(subject))
-                    .pluck::<i64>("role_id")
+                    .pluck::<Uuid>("role_id")
                     .await?
             }
         };
@@ -945,7 +949,7 @@ impl PermissionManager {
         Ok(granted)
     }
 
-    async fn load_role_scopes(&self, role_id: i64) -> laravel::Result<Vec<String>> {
+    async fn load_role_scopes(&self, role_id: Uuid) -> laravel::Result<Vec<String>> {
         let perm_id_col = format!("{}.id", self.tables.permissions);
         let pivot_perm_col = format!("{}.permission_id", self.tables.permission_role);
         let pivot_role_col = format!("{}.role_id", self.tables.permission_role);
@@ -1006,7 +1010,7 @@ impl PermissionManager {
         Ok(())
     }
 
-    pub async fn forget_roles(&self, role_ids: &[i64]) -> laravel::Result<()> {
+    pub async fn forget_roles(&self, role_ids: &[Uuid]) -> laravel::Result<()> {
         if let Some(repo) = self.cache_repo()? {
             for &role_id in role_ids {
                 repo.forget(&Self::role_cache_key(role_id)).await?;
@@ -1023,7 +1027,7 @@ impl PermissionManager {
         )
     }
 
-    fn role_cache_key(role_id: i64) -> String {
+    fn role_cache_key(role_id: Uuid) -> String {
         format!("saola.permission.role.{role_id}")
     }
 }

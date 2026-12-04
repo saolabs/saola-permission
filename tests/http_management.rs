@@ -183,8 +183,9 @@ async fn permission_and_role_http_management_end_to_end() {
         .iter()
         .find(|p| p["module_path"] == json!(["posts"]) && p["operation"] == "read")
         .unwrap()["id"]
-        .as_i64()
-        .unwrap();
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     // Register a custom permission (201 then idempotent 200), invalid -> 422
     app.post("/api/admin/permissions")
@@ -205,7 +206,7 @@ async fn permission_and_role_http_management_end_to_end() {
         .await;
     custom_created.assert_created();
     assert_eq!(custom_created.json()["created"], true);
-    let custom_id = custom_created.json()["data"]["id"].as_i64().unwrap();
+    let custom_id = custom_created.json()["data"]["id"].as_str().unwrap().to_owned();
 
     let custom_again = app
         .post("/api/admin/permissions")
@@ -260,7 +261,7 @@ async fn permission_and_role_http_management_end_to_end() {
         }))
         .await;
     created_role.assert_created();
-    let role_id = created_role.json()["data"]["id"].as_i64().unwrap();
+    let role_id = created_role.json()["data"]["id"].as_str().unwrap().to_owned();
     assert_eq!(created_role.json()["data"]["permission_ids"], json!([posts_read_id]));
 
     // Duplicate or blank role name -> 422
@@ -280,7 +281,7 @@ async fn permission_and_role_http_management_end_to_end() {
         .acting_as(&super_admin)
         .await
         .assert_ok();
-    app.get("/api/admin/roles/999999")
+    app.get("/api/admin/roles/00000000-0000-0000-0000-000000000000")
         .acting_as(&super_admin)
         .await
         .assert_not_found();
