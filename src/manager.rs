@@ -696,6 +696,13 @@ impl PermissionManager {
                         created_at: &now,
                         updated_at: &now,
                     },
+                    SubjectId::Text(id) if self.subject_uuid(id).is_some() => values! {
+                        role_id: role_id,
+                        subject_type: subject_type,
+                        subject_id: self.subject_uuid(id).unwrap(),
+                        created_at: &now,
+                        updated_at: &now,
+                    },
                     SubjectId::Text(id) => values! {
                         role_id: role_id,
                         subject_type: subject_type,
@@ -720,7 +727,7 @@ impl PermissionManager {
     ) -> laravel::Result<()> {
         let role_ids = self.resolve_role_ids(roles).await?;
         if !role_ids.is_empty() {
-            let cond = Self::subject_filter(subject) & col("role_id").is_in(role_ids);
+            let cond = self.subject_filter(subject) & col("role_id").is_in(role_ids);
             self.table(&self.tables.role_assignments)
                 .filter(cond)
                 .delete()
@@ -738,7 +745,7 @@ impl PermissionManager {
         let role_ids = self.resolve_role_ids(roles).await?;
         let subject_id = subject.permission_subject_id();
         let subject_type = subject.permission_subject_type();
-        let filter = Self::subject_filter(subject);
+        let filter = self.subject_filter(subject);
         let manager = self.clone();
 
         self.run_tx(async move |_tx| {
@@ -760,7 +767,14 @@ impl PermissionManager {
                             created_at: &now,
                             updated_at: &now,
                         },
-                        SubjectId::Text(id) => values! {
+                        SubjectId::Text(id) if self.subject_uuid(id).is_some() => values! {
+                        role_id: role_id,
+                        subject_type: subject_type,
+                        subject_id: self.subject_uuid(id).unwrap(),
+                        created_at: &now,
+                        updated_at: &now,
+                    },
+                    SubjectId::Text(id) => values! {
                             role_id: role_id,
                             subject_type: subject_type,
                             subject_id: id.as_str(),
@@ -784,7 +798,7 @@ impl PermissionManager {
 
     pub async fn detach_all_roles<S: PermissionSubject>(&self, subject: &S) -> laravel::Result<()> {
         self.table(&self.tables.role_assignments)
-            .filter(Self::subject_filter(subject))
+            .filter(self.subject_filter(subject))
             .delete()
             .await?;
         self.forget_subject(subject).await?;
@@ -796,13 +810,7 @@ impl PermissionManager {
         let assign_role_col = format!("{}.role_id", self.tables.role_assignments);
         let assign_type_col = format!("{}.subject_type", self.tables.role_assignments);
         let assign_id_col = format!("{}.subject_id", self.tables.role_assignments);
-        let subject_type = subject.permission_subject_type();
-        let filter = match subject.permission_subject_id() {
-            SubjectId::Int(id) => col(&assign_type_col).eq(subject_type) & col(&assign_id_col).eq(id),
-            SubjectId::Text(id) => {
-                col(&assign_type_col).eq(subject_type) & col(&assign_id_col).eq(id)
-            }
-        };
+        let filter = self.subject_cond(subject, &assign_type_col, &assign_id_col);
 
         self.table(&self.tables.roles)
             .join(
@@ -825,13 +833,7 @@ impl PermissionManager {
         let assign_role_col = format!("{}.role_id", self.tables.role_assignments);
         let assign_type_col = format!("{}.subject_type", self.tables.role_assignments);
         let assign_id_col = format!("{}.subject_id", self.tables.role_assignments);
-        let subject_type = subject.permission_subject_type();
-        let subject_filter = match subject.permission_subject_id() {
-            SubjectId::Int(id) => col(&assign_type_col).eq(subject_type) & col(&assign_id_col).eq(id),
-            SubjectId::Text(id) => {
-                col(&assign_type_col).eq(subject_type) & col(&assign_id_col).eq(id)
-            }
-        };
+        let subject_filter = self.subject_cond(subject, &assign_type_col, &assign_id_col);
 
         self.table(&self.tables.roles)
             .join(
@@ -872,11 +874,23 @@ impl PermissionManager {
         Ok(ids)
     }
 
-    fn subject_filter<S: PermissionSubject>(subject: &S) -> db::Condition {
-        let subject_type = subject.permission_subject_type();
+    fn subject_filter<S: PermissionSubject>(&self, subject: &S) -> db::Condition {
+        self.subject_cond(subject, "subject_type", "subject_id")
+    }
+
+    /// Uuid-keyed tables compare against a uuid column: bind text ids as Uuid (Postgres rejects uuid = text).
+    fn subject_uuid(&self, id: &str) -> Option<laravel::str::Uuid> {
+        (self.subject_key_type == SubjectKeyType::Uuid).then(|| id.parse().ok()).flatten()
+    }
+
+    fn subject_cond<S: PermissionSubject>(&self, subject: &S, type_col: &str, id_col: &str) -> db::Condition {
+        let ty = col(type_col).eq(subject.permission_subject_type());
         match subject.permission_subject_id() {
-            SubjectId::Int(id) => col("subject_type").eq(subject_type) & col("subject_id").eq(id),
-            SubjectId::Text(id) => col("subject_type").eq(subject_type) & col("subject_id").eq(id),
+            SubjectId::Int(id) => ty & col(id_col).eq(id),
+            SubjectId::Text(id) => match self.subject_uuid(&id) {
+                Some(u) => ty & col(id_col).eq(u),
+                None => ty & col(id_col).eq(id),
+            },
         }
     }
 
@@ -892,7 +906,7 @@ impl PermissionManager {
         let role_ids = match self.cache_repo()? {
             Some(repo) => {
                 let manager = self.clone();
-                let filter = Self::subject_filter(subject);
+                let filter = self.subject_filter(subject);
                 repo.remember(&subject_key, (self.cache_ttl as i64).seconds(), async move || {
                     manager
                         .table(&manager.tables.role_assignments)
@@ -904,7 +918,7 @@ impl PermissionManager {
             }
             None => {
                 self.table(&self.tables.role_assignments)
-                    .filter(Self::subject_filter(subject))
+                    .filter(self.subject_filter(subject))
                     .pluck::<i64>("role_id")
                     .await?
             }
