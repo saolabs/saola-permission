@@ -2,6 +2,14 @@
 
 Scoped role-based access control for **Laravel for Rust** (`laravel-rust`), compatible with the PHP `saola/permission` database schema, `scope_key` SHA-256 hash format, `Operation` vocabulary, and `RouteAccess` prefix compression.
 
+## Declaring permissions at the route (with `saola-kit`'s `permission` feature)
+
+`ScopeFrame`, `resolve_scope` and `RoutePermissionRegistry::declare_route` let a router declare each route's permissions once; the resulting matrix equals the one from a whole-tree registration. `Operation::Access` crosses module boundaries, other grants never reach descendant modules.
+
+## Grantable cells
+
+`CellCatalog` ports the PHP `Access::declare` policy: modules declare `group -> module -> operations`, `requirements()` feeds `sync_catalog`, `matrix()` yields the role-form matrix spec, and `allows(manager, subject, owner, module, op)` requires the panel `Access` cell **and** the module cell (owners bypass; undeclared cells are denied).
+
 ## Features
 
 - **4-table schema parity**: `roles`, `permissions`, `permission_role`, `role_assignments` via `create_permission_tables` (supports `Int`, `Uuid`, `Ulid`, `String` subject keys).

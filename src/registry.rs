@@ -106,10 +106,49 @@ struct ContextDecl {
     children: Vec<ScopeChild>,
 }
 
+/// One level of the scope a route is declared in, outermost first (context-wide groups, modules).
+/// Router integrations (`saola-kit`) keep a stack of these while routes are being registered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeFrame {
+    Module { slug: String, permissions: Vec<Operation> },
+    Group { permissions: Vec<Operation> },
+}
+
+/// Resolves `(module_path, inherited, required)` for a route declared under `frames`, with the same
+/// rules as [`RoutePermissionRegistry::matrix`]: grants never reach descendant modules, only
+/// `Access` crosses a module boundary.
+pub fn resolve_scope(
+    context: &str,
+    frames: &[ScopeFrame],
+    declared: &[Operation],
+) -> (Vec<String>, Vec<PermissionRequirement>, Vec<PermissionRequirement>) {
+    let mut modules: Vec<String> = Vec::new();
+    let mut inherited: Vec<PermissionRequirement> = Vec::new();
+    for frame in frames {
+        match frame {
+            ScopeFrame::Module { slug, permissions } => {
+                modules.push(slug.clone());
+                let barrier: Vec<_> = inherited
+                    .iter()
+                    .filter(|r| r.operation == Operation::Access)
+                    .cloned()
+                    .collect();
+                inherited = build_required(context, &modules, &barrier, permissions);
+            }
+            ScopeFrame::Group { permissions } => {
+                inherited = build_required(context, &modules, &inherited, permissions);
+            }
+        }
+    }
+    let required = build_required(context, &modules, &inherited, declared);
+    (modules, inherited, required)
+}
+
 /// Declarative route permission matrix matching `Saola\Permission\Services\PermissionRegistry`.
 #[derive(Debug, Clone, Default)]
 pub struct RoutePermissionRegistry {
     contexts: Vec<ContextDecl>,
+    declared: Vec<RoutePermissionEntry>,
 }
 
 impl RoutePermissionRegistry {
@@ -133,6 +172,33 @@ impl RoutePermissionRegistry {
         self
     }
 
+    /// Records a route declared under `frames` as it is registered (the router-integrated path),
+    /// instead of describing the whole tree up front with [`Self::register_context`].
+    /// Routes with no requirement at all are not recorded.
+    pub fn declare_route(
+        &mut self,
+        context: &str,
+        frames: &[ScopeFrame],
+        route_name: Option<&str>,
+        methods: &[&str],
+        permissions: &[Operation],
+    ) {
+        let (module_path, inherited, required) = resolve_scope(context, frames, permissions);
+        if required.is_empty() {
+            return;
+        }
+        let methods: Vec<String> = methods.iter().map(|m| (*m).to_owned()).collect();
+        self.declared.push(RoutePermissionEntry {
+            context: context.to_owned(),
+            module_path,
+            route_name: route_name.map(str::to_owned),
+            methods: normalize_methods(&methods),
+            declared_permissions: permissions.to_vec(),
+            inherited_permissions: inherited,
+            required_permissions: required,
+        });
+    }
+
     pub fn matrix(&self, context_filter: Option<&str>) -> Vec<RoutePermissionEntry> {
         let mut rows = Vec::new();
         for ctx in &self.contexts {
@@ -145,6 +211,12 @@ impl RoutePermissionRegistry {
                 walk_child(child, &ctx.slug, &[], &required, &mut rows);
             }
         }
+        rows.extend(
+            self.declared
+                .iter()
+                .filter(|row| context_filter.is_none_or(|filter| filter == row.context))
+                .cloned(),
+        );
         rows
     }
 

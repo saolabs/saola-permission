@@ -1,3 +1,4 @@
+pub mod cells;
 pub mod config;
 pub mod http;
 pub mod manager;
@@ -17,9 +18,12 @@ pub use config::{PermissionConfig, PermissionTables, SubjectKeyType};
 pub use http::SubjectResolver;
 pub use manager::PermissionManager;
 pub use middleware::RequirePermission;
+pub use cells::{COLUMNS, CellCatalog};
 pub use models::{PermissionRecord, PermissionSubject, Role, RoleRef, SubjectId};
 pub use operation::Operation;
-pub use registry::{RoutePermissionEntry, RoutePermissionRegistry, ScopeBuilder};
+pub use registry::{
+    RoutePermissionEntry, RoutePermissionRegistry, ScopeBuilder, ScopeFrame, resolve_scope,
+};
 pub use requirement::{PermissionError, PermissionRequirement};
 pub use route_access::{AllowedRoutes, RouteAccess};
 pub use schema::{create_permission_tables, drop_permission_tables};
